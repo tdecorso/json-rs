@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::fmt::{Display, Formatter, Write};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -156,6 +156,13 @@ impl Value {
         let mut out = String::new();
         write_value(&mut out, self, pretty, 0)?;
         Ok(out)
+    }
+}
+
+impl Display for Value {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), std::fmt::Error> {
+        let out = self.serialize(true).map_err(|_| std::fmt::Error)?;
+        write!(f, "{out}")
     }
 }
 
