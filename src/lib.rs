@@ -17,14 +17,17 @@ pub enum ParseError {
     TrailingGarbage,
     InvalidNumber,
     InvalidLiteral,
+    DepthLimitExceeded,
+    InvalidArray,
 }
+
+const JSON_MAX_DEPTH: usize = 200;
 
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
     line: usize,
     col: usize,
-    depth: usize,
 }
 
 fn is_unescaped(c: char) -> bool {
@@ -204,7 +207,38 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn consume_value(&mut self) -> Result<Value, ParseError> {
+    fn consume_array(&mut self, depth: usize) -> Result<Value, ParseError> {
+        if depth >= JSON_MAX_DEPTH {
+            return Err(ParseError::DepthLimitExceeded);
+        }
+        self.advance()?;
+        let mut items = Vec::new();
+        self.skip_ws()?;
+
+        if self.peek() == Some(']') {
+            self.advance()?;
+            return Ok(Value::Array(items));
+        }
+
+        loop {
+            let value = self.consume_value(depth + 1)?;
+            items.push(value);
+            self.skip_ws()?;
+            match self.peek() {
+                Some(']') => {
+                    self.advance()?;
+                    return Ok(Value::Array(items));
+                }
+                Some(',') => {
+                    self.advance()?;
+                    self.skip_ws()?;
+                }
+                _ => return Err(ParseError::InvalidArray),
+            }
+        }
+    }
+
+    fn consume_value(&mut self, depth: usize) -> Result<Value, ParseError> {
         match self.peek() {
             Some('"') => Ok(Value::String(self.consume_string()?)),
             Some('-') => Ok(Value::Number(self.consume_number()?)),
@@ -221,6 +255,7 @@ impl Parser<'_> {
                 self.consume_literal("null")?;
                 Ok(Value::Null)
             }
+            Some('[') => self.consume_array(depth),
             _ => Err(ParseError::UnexpectedEnd),
         }
     }
@@ -232,11 +267,10 @@ pub fn parse(buffer: &str) -> Result<Value, ParseError> {
         pos: 0,
         line: 1,
         col: 0,
-        depth: 0,
     };
 
     parser.skip_ws()?;
-    let result = parser.consume_value()?;
+    let result = parser.consume_value(0)?;
     parser.skip_ws()?;
     if !parser.at_end() {
         return Err(ParseError::TrailingGarbage);
@@ -325,5 +359,54 @@ mod tests {
         assert!(parse("tru").is_err());
         assert!(parse("truex").is_err());
         assert!(parse("nul").is_err());
+    }
+
+    #[test]
+    fn empty_array() {
+        assert_eq!(parse("[]"), Ok(Value::Array(vec![])));
+    }
+    #[test]
+    fn flat_array() {
+        assert_eq!(
+            parse("[1, 2, 3]"),
+            Ok(Value::Array(vec![
+                Value::Number(1.0),
+                Value::Number(2.0),
+                Value::Number(3.0),
+            ]))
+        );
+    }
+    #[test]
+    fn mixed_array() {
+        assert_eq!(
+            parse(r#"[1, "two", true, null]"#),
+            Ok(Value::Array(vec![
+                Value::Number(1.0),
+                Value::String("two".to_string()),
+                Value::Boolean(true),
+                Value::Null,
+            ]))
+        );
+    }
+    #[test]
+    fn nested_array() {
+        assert_eq!(
+            parse("[[1], [2, 3]]"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![Value::Number(1.0)]),
+                Value::Array(vec![Value::Number(2.0), Value::Number(3.0)]),
+            ]))
+        );
+    }
+    #[test]
+    fn array_errors() {
+        assert!(parse("[1,]").is_err()); // trailing comma
+        assert!(parse("[1, 2").is_err()); // unclosed
+        assert!(parse("[1 2]").is_err()); // missing comma
+    }
+    #[test]
+    fn depth_limit() {
+        let deep = format!("{}{}", "[".repeat(201), "]".repeat(201));
+        assert!(parse(&deep).is_err());
     }
 }
