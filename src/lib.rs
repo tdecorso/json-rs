@@ -19,6 +19,7 @@ pub enum ParseError {
     InvalidLiteral,
     DepthLimitExceeded,
     InvalidArray,
+    InvalidObject,
 }
 
 const JSON_MAX_DEPTH: usize = 200;
@@ -31,9 +32,9 @@ struct Parser<'a> {
 }
 
 fn is_unescaped(c: char) -> bool {
-    return (c >= 0x20 as char && c <= 0x21 as char)
+    (c >= 0x20 as char && c <= 0x21 as char)
         || (c >= 0x23 as char && c <= 0x5B as char)
-        || (c >= 0x5D as char && c <= '\u{10FFFF}');
+        || (c >= 0x5D as char && c <= '\u{10FFFF}')
 }
 
 fn simple_escape(c: char) -> Option<char> {
@@ -55,7 +56,7 @@ fn hex_value(c: char) -> Option<u16> {
 }
 
 fn is_digit1_9(c: char) -> bool {
-    c >= '1' && c <= '9'
+    ('1'..='9').contains(&c)
 }
 
 impl Parser<'_> {
@@ -98,54 +99,61 @@ impl Parser<'_> {
         Ok(out)
     }
 
+    fn consume_unicode_escape(&mut self) -> Result<char, ParseError> {
+        self.advance()?;
+        let hi = self.consume_hex()?;
+        let cp = if (0xD800..=0xDBFF).contains(&hi) {
+            if self.peek() != Some('\\') {
+                return Err(ParseError::InvalidHexSequence);
+            }
+            self.advance()?;
+            if self.peek() != Some('u') {
+                return Err(ParseError::InvalidHexSequence);
+            }
+            self.advance()?;
+            let lo = self.consume_hex()?;
+            if !(0xDC00..=0xDFFF).contains(&lo) {
+                return Err(ParseError::InvalidHexSequence);
+            }
+            0x10000u32 + ((hi as u32 - 0xD800) << 10) + (lo as u32 - 0xDC00)
+        } else if (0xDC00..=0xDFFF).contains(&hi) {
+            return Err(ParseError::InvalidHexSequence);
+        } else {
+            hi as u32
+        };
+        char::from_u32(cp).ok_or(ParseError::InvalidHexSequence)
+    }
+
     fn consume_string(&mut self) -> Result<String, ParseError> {
         self.advance()?;
         let mut s = String::new();
         loop {
-            let c = self.peek().ok_or(ParseError::UnexpectedEnd)?;
-            if c == '"' {
-                self.advance()?;
-                break;
-            }
-            if is_unescaped(c) {
-                self.advance()?;
-                s.push(c);
-                continue;
-            }
-            if c == '\\' {
-                self.advance()?;
-                let e = self.peek().ok_or(ParseError::UnexpectedEnd)?;
-                if let Some(decoded) = simple_escape(e) {
+            match self.peek() {
+                Some('"') => {
                     self.advance()?;
-                    s.push(decoded);
-                } else if e == 'u' {
-                    self.advance()?;
-                    let hi = self.consume_hex()?;
-                    let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                        if self.peek() != Some('\\') {
-                            return Err(ParseError::InvalidHexSequence);
-                        }
-                        self.advance()?;
-                        if self.peek() != Some('u') {
-                            return Err(ParseError::InvalidHexSequence);
-                        }
-                        self.advance()?;
-                        let lo = self.consume_hex()?;
-                        if !(0xDC00..=0xDFFF).contains(&lo) {
-                            return Err(ParseError::InvalidHexSequence);
-                        }
-                        0x10000u32 + ((hi as u32 - 0xD800) << 10) + (lo as u32 - 0xDC00)
-                    } else if (0xDC00..=0xDFFF).contains(&hi) {
-                        return Err(ParseError::InvalidHexSequence);
-                    } else {
-                        hi as u32
-                    };
-                    let ch = char::from_u32(cp).ok_or(ParseError::InvalidHexSequence)?;
-                    s.push(ch);
-                } else {
-                    return Err(ParseError::InvalidEscape);
+                    break;
                 }
-                continue;
+                Some(c) if is_unescaped(c) => {
+                    self.advance()?;
+                    s.push(c);
+                    continue;
+                }
+                Some('\\') => {
+                    self.advance()?;
+                    let e = self.peek().ok_or(ParseError::UnexpectedEnd)?;
+                    if let Some(decoded) = simple_escape(e) {
+                        self.advance()?;
+                        s.push(decoded);
+                    } else if e == 'u' {
+                        let ch = self.consume_unicode_escape()?;
+                        s.push(ch);
+                    } else {
+                        return Err(ParseError::InvalidEscape);
+                    }
+                    continue;
+                }
+                None => return Err(ParseError::UnexpectedEnd),
+                Some(_) => return Err(ParseError::InvalidString),
             }
         }
         Ok(s)
@@ -162,7 +170,7 @@ impl Parser<'_> {
             Some('0') => self.advance()?,
             Some(c) if is_digit1_9(c) => {
                 self.advance()?;
-                while matches![self.peek(), Some(c) if c.is_ascii_digit()] {
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                     self.advance()?;
                 }
             }
@@ -238,6 +246,51 @@ impl Parser<'_> {
         }
     }
 
+    fn consume_object(&mut self, depth: usize) -> Result<Value, ParseError> {
+        if depth >= JSON_MAX_DEPTH {
+            return Err(ParseError::DepthLimitExceeded);
+        }
+        self.advance()?;
+        let mut members = Vec::new();
+        self.skip_ws()?;
+
+        if self.peek() == Some('}') {
+            self.advance()?;
+            return Ok(Value::Object(members));
+        }
+
+        loop {
+            self.skip_ws()?;
+            if self.peek() != Some('"') {
+                return Err(ParseError::InvalidObject);
+            }
+            let key = self.consume_string()?;
+
+            self.skip_ws()?;
+            if self.peek() != Some(':') {
+                return Err(ParseError::InvalidObject);
+            }
+            self.advance()?;
+            self.skip_ws()?;
+
+            let value = self.consume_value(depth + 1)?;
+            members.push((key, value));
+
+            self.skip_ws()?;
+            match self.peek() {
+                Some('}') => {
+                    self.advance()?;
+                    return Ok(Value::Object(members));
+                }
+                Some(',') => {
+                    self.advance()?;
+                    self.skip_ws()?;
+                }
+                _ => return Err(ParseError::InvalidObject),
+            }
+        }
+    }
+
     fn consume_value(&mut self, depth: usize) -> Result<Value, ParseError> {
         match self.peek() {
             Some('"') => Ok(Value::String(self.consume_string()?)),
@@ -256,6 +309,7 @@ impl Parser<'_> {
                 Ok(Value::Null)
             }
             Some('[') => self.consume_array(depth),
+            Some('{') => self.consume_object(depth),
             _ => Err(ParseError::UnexpectedEnd),
         }
     }
@@ -408,5 +462,49 @@ mod tests {
     fn depth_limit() {
         let deep = format!("{}{}", "[".repeat(201), "]".repeat(201));
         assert!(parse(&deep).is_err());
+    }
+    #[test]
+    fn empty_object() {
+        assert_eq!(parse("{}"), Ok(Value::Object(vec![])));
+    }
+    #[test]
+    fn simple_object() {
+        assert_eq!(
+            parse(r#"{"a": 1, "b": true}"#),
+            Ok(Value::Object(vec![
+                ("a".to_string(), Value::Number(1.0)),
+                ("b".to_string(), Value::Boolean(true)),
+            ]))
+        );
+    }
+    #[test]
+    fn nested_object() {
+        assert_eq!(
+            parse(r#"{"a": {"b": [1, 2]}}"#),
+            Ok(Value::Object(vec![(
+                "a".to_string(),
+                Value::Object(vec![(
+                    "b".to_string(),
+                    Value::Array(vec![Value::Number(1.0), Value::Number(2.0)]),
+                )]),
+            )]))
+        );
+    }
+    #[test]
+    fn object_errors() {
+        assert!(parse(r#"{"a" 1}"#).is_err()); // missing colon
+        assert!(parse(r#"{"a": 1,}"#).is_err()); // trailing comma
+        assert!(parse(r#"{1: 2}"#).is_err()); // non-string key
+        assert!(parse(r#"{"a": 1"#).is_err()); // unclosed
+    }
+    #[test]
+    fn duplicate_keys() {
+        assert_eq!(
+            parse(r#"{"a": 1, "a": 2}"#),
+            Ok(Value::Object(vec![
+                ("a".to_string(), Value::Number(1.0)),
+                ("a".to_string(), Value::Number(2.0)),
+            ]))
+        );
     }
 }
