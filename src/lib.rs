@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -31,6 +33,11 @@ struct Parser<'a> {
     col: usize,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum SerializeError {
+    NonFiniteNumber,
+}
+
 fn is_unescaped(c: char) -> bool {
     (c >= 0x20 as char && c <= 0x21 as char)
         || (c >= 0x23 as char && c <= 0x5B as char)
@@ -57,6 +64,99 @@ fn hex_value(c: char) -> Option<u16> {
 
 fn is_digit1_9(c: char) -> bool {
     ('1'..='9').contains(&c)
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent * 2 {
+        out.push(' ');
+    }
+}
+
+fn write_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                write!(out, "\\u{code:04X}").unwrap();
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_value(
+    out: &mut String,
+    value: &Value,
+    pretty: bool,
+    indent: usize,
+) -> Result<(), SerializeError> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if !n.is_finite() {
+                return Err(SerializeError::NonFiniteNumber);
+            }
+            write!(out, "{n}").unwrap();
+        }
+        Value::String(s) => write_string(out, s),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if pretty {
+                    out.push('\n');
+                    push_indent(out, indent + 1);
+                }
+                write_value(out, item, pretty, indent + 1)?;
+            }
+            if pretty && !items.is_empty() {
+                out.push('\n');
+                push_indent(out, indent);
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            out.push('{');
+            for (i, (key, val)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if pretty {
+                    out.push('\n');
+                    push_indent(out, indent + 1);
+                }
+                write_string(out, key);
+                out.push_str(if pretty { ": " } else { ":" });
+                write_value(out, val, pretty, indent + 1)?;
+            }
+            if pretty && !members.is_empty() {
+                out.push('\n');
+                push_indent(out, indent);
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+impl Value {
+    pub fn serialize(&self, pretty: bool) -> Result<String, SerializeError> {
+        let mut out = String::new();
+        write_value(&mut out, self, pretty, 0)?;
+        Ok(out)
+    }
 }
 
 impl Parser<'_> {
@@ -506,5 +606,60 @@ mod tests {
                 ("a".to_string(), Value::Number(2.0)),
             ]))
         );
+    }
+
+    #[test]
+    fn serialize_compact() {
+        let v = parse(" [1, 2] ").unwrap();
+        assert_eq!(v.serialize(false).unwrap(), "[1,2]");
+    }
+
+    #[test]
+    fn serialize_pretty() {
+        let v = parse(r#"{"a":1,"b":[true,null]}"#).unwrap();
+        assert_eq!(
+            v.serialize(true).unwrap(),
+            "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ]\n}"
+        );
+    }
+
+    #[test]
+    fn serialize_escapes() {
+        let v = Value::String("a\nb\t\"c\\".to_string());
+        assert_eq!(v.serialize(false).unwrap(), "\"a\\nb\\t\\\"c\\\\\"");
+    }
+
+    #[test]
+    fn serialize_control_char() {
+        assert_eq!(
+            Value::String("\u{1}".to_string()).serialize(false).unwrap(),
+            "\"\\u0001\""
+        );
+    }
+
+    #[test]
+    fn serialize_non_ascii_raw() {
+        let v = Value::String("é😀".to_string());
+        assert_eq!(v.serialize(false).unwrap(), "\"é😀\"");
+    }
+
+    #[test]
+    fn serialize_non_finite_errors() {
+        assert_eq!(
+            Value::Number(f64::NAN).serialize(false),
+            Err(SerializeError::NonFiniteNumber)
+        );
+    }
+
+    fn roundtrip(input: &str) {
+        let v = parse(input).unwrap();
+        let text = v.serialize(false).unwrap();
+        assert_eq!(parse(&text).unwrap(), v);
+    }
+
+    #[test]
+    fn roundtrip_values() {
+        roundtrip(r#"{"a":[1,-2.5,1e3],"b":"x\ny","c":[true,false,null]}"#);
+        roundtrip(r#"[[],[{}],{"k":{"n":[0,-0.0]}}]"#);
     }
 }
