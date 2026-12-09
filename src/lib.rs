@@ -16,6 +16,7 @@ pub enum ParseError {
     InvalidEscape,
     TrailingGarbage,
     InvalidNumber,
+    InvalidLiteral,
 }
 
 struct Parser<'a> {
@@ -193,11 +194,33 @@ impl Parser<'_> {
             .map_err(|_| ParseError::InvalidNumber)
     }
 
+    fn consume_literal(&mut self, word: &str) -> Result<(), ParseError> {
+        for expected in word.chars() {
+            if self.peek() != Some(expected) {
+                return Err(ParseError::InvalidLiteral);
+            }
+            self.advance()?;
+        }
+        Ok(())
+    }
+
     fn consume_value(&mut self) -> Result<Value, ParseError> {
         match self.peek() {
             Some('"') => Ok(Value::String(self.consume_string()?)),
             Some('-') => Ok(Value::Number(self.consume_number()?)),
             Some(c) if c.is_ascii_digit() => Ok(Value::Number(self.consume_number()?)),
+            Some('t') => {
+                self.consume_literal("true")?;
+                Ok(Value::Boolean(true))
+            }
+            Some('f') => {
+                self.consume_literal("false")?;
+                Ok(Value::Boolean(false))
+            }
+            Some('n') => {
+                self.consume_literal("null")?;
+                Ok(Value::Null)
+            }
             _ => Err(ParseError::UnexpectedEnd),
         }
     }
@@ -287,5 +310,20 @@ mod tests {
     #[test]
     fn empty_input() {
         assert!(parse("").is_err());
+    }
+    #[test]
+    fn null_literal() {
+        assert_eq!(parse("null"), Ok(Value::Null));
+    }
+    #[test]
+    fn bool_literals() {
+        assert_eq!(parse("true"), Ok(Value::Boolean(true)));
+        assert_eq!(parse("false"), Ok(Value::Boolean(false)));
+    }
+    #[test]
+    fn bad_literals() {
+        assert!(parse("tru").is_err());
+        assert!(parse("truex").is_err());
+        assert!(parse("nul").is_err());
     }
 }
