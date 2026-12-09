@@ -1,0 +1,291 @@
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    UnexpectedEnd,
+    InvalidHexSequence,
+    InvalidString,
+    InvalidEscape,
+    TrailingGarbage,
+    InvalidNumber,
+}
+
+struct Parser<'a> {
+    input: &'a str,
+    pos: usize,
+    line: usize,
+    col: usize,
+    depth: usize,
+}
+
+fn is_unescaped(c: char) -> bool {
+    return (c >= 0x20 as char && c <= 0x21 as char)
+        || (c >= 0x23 as char && c <= 0x5B as char)
+        || (c >= 0x5D as char && c <= '\u{10FFFF}');
+}
+
+fn simple_escape(c: char) -> Option<char> {
+    match c {
+        '"' => Some('"'),
+        '\\' => Some('\\'),
+        '/' => Some('/'),
+        'b' => Some('\u{0008}'),
+        'f' => Some('\u{000C}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        _ => None,
+    }
+}
+
+fn hex_value(c: char) -> Option<u16> {
+    c.to_digit(16).map(|value| value as u16)
+}
+
+fn is_digit1_9(c: char) -> bool {
+    c >= '1' && c <= '9'
+}
+
+impl Parser<'_> {
+    fn at_end(&self) -> bool {
+        self.pos >= self.input.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.input.get(self.pos..)?.chars().next()
+    }
+
+    fn advance(&mut self) -> Result<(), ParseError> {
+        let ch = self.peek().ok_or(ParseError::UnexpectedEnd)?;
+        self.pos += ch.len_utf8();
+
+        if ch == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Ok(())
+    }
+
+    fn skip_ws(&mut self) -> Result<(), ParseError> {
+        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+            self.advance()?;
+        }
+        Ok(())
+    }
+
+    fn consume_hex(&mut self) -> Result<u16, ParseError> {
+        let mut out: u16 = 0;
+        for _ in 0..4 {
+            let c = self.peek().ok_or(ParseError::UnexpectedEnd)?;
+            let v = hex_value(c).ok_or(ParseError::InvalidHexSequence)?;
+            self.advance()?;
+            out = (out << 4) | v;
+        }
+        Ok(out)
+    }
+
+    fn consume_string(&mut self) -> Result<String, ParseError> {
+        self.advance()?;
+        let mut s = String::new();
+        loop {
+            let c = self.peek().ok_or(ParseError::UnexpectedEnd)?;
+            if c == '"' {
+                self.advance()?;
+                break;
+            }
+            if is_unescaped(c) {
+                self.advance()?;
+                s.push(c);
+                continue;
+            }
+            if c == '\\' {
+                self.advance()?;
+                let e = self.peek().ok_or(ParseError::UnexpectedEnd)?;
+                if let Some(decoded) = simple_escape(e) {
+                    self.advance()?;
+                    s.push(decoded);
+                } else if e == 'u' {
+                    self.advance()?;
+                    let hi = self.consume_hex()?;
+                    let cp = if (0xD800..=0xDBFF).contains(&hi) {
+                        if self.peek() != Some('\\') {
+                            return Err(ParseError::InvalidHexSequence);
+                        }
+                        self.advance()?;
+                        if self.peek() != Some('u') {
+                            return Err(ParseError::InvalidHexSequence);
+                        }
+                        self.advance()?;
+                        let lo = self.consume_hex()?;
+                        if !(0xDC00..=0xDFFF).contains(&lo) {
+                            return Err(ParseError::InvalidHexSequence);
+                        }
+                        0x10000u32 + ((hi as u32 - 0xD800) << 10) + (lo as u32 - 0xDC00)
+                    } else if (0xDC00..=0xDFFF).contains(&hi) {
+                        return Err(ParseError::InvalidHexSequence);
+                    } else {
+                        hi as u32
+                    };
+                    let ch = char::from_u32(cp).ok_or(ParseError::InvalidHexSequence)?;
+                    s.push(ch);
+                } else {
+                    return Err(ParseError::InvalidEscape);
+                }
+                continue;
+            }
+        }
+        Ok(s)
+    }
+
+    fn consume_number(&mut self) -> Result<f64, ParseError> {
+        let start = self.pos;
+
+        if self.peek() == Some('-') {
+            self.advance()?;
+        }
+
+        match self.peek() {
+            Some('0') => self.advance()?,
+            Some(c) if is_digit1_9(c) => {
+                self.advance()?;
+                while matches![self.peek(), Some(c) if c.is_ascii_digit()] {
+                    self.advance()?;
+                }
+            }
+            _ => return Err(ParseError::InvalidNumber),
+        }
+
+        if self.peek() == Some('.') {
+            self.advance()?;
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                return Err(ParseError::InvalidNumber);
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.advance()?;
+            }
+        }
+
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.advance()?;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.advance()?;
+            }
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                return Err(ParseError::InvalidNumber);
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.advance()?;
+            }
+        }
+
+        self.input[start..self.pos]
+            .parse::<f64>()
+            .map_err(|_| ParseError::InvalidNumber)
+    }
+
+    fn consume_value(&mut self) -> Result<Value, ParseError> {
+        match self.peek() {
+            Some('"') => Ok(Value::String(self.consume_string()?)),
+            Some('-') => Ok(Value::Number(self.consume_number()?)),
+            Some(c) if c.is_ascii_digit() => Ok(Value::Number(self.consume_number()?)),
+            _ => Err(ParseError::UnexpectedEnd),
+        }
+    }
+}
+
+pub fn parse(buffer: &str) -> Result<Value, ParseError> {
+    let mut parser = Parser {
+        input: buffer,
+        pos: 0,
+        line: 1,
+        col: 0,
+        depth: 0,
+    };
+
+    parser.skip_ws()?;
+    let result = parser.consume_value()?;
+    parser.skip_ws()?;
+    if !parser.at_end() {
+        return Err(ParseError::TrailingGarbage);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_string() {
+        assert_eq!(parse(r#""""#), Ok(Value::String(String::new())));
+    }
+    #[test]
+    fn simple_escapes() {
+        assert_eq!(
+            parse(r#""a\n\t\\\"""#),
+            Ok(Value::String("a\n\t\\\"".to_string()))
+        );
+    }
+    #[test]
+    fn unicode_basic() {
+        assert_eq!(parse(r#""\u0041""#), Ok(Value::String("A".to_string())));
+    }
+    #[test]
+    fn unicode_e_acute() {
+        assert_eq!(parse(r#""\u00E9""#), Ok(Value::String("é".to_string())));
+    }
+    #[test]
+    fn surrogate_pair() {
+        assert_eq!(
+            parse(r#""\uD83D\uDE00""#),
+            Ok(Value::String("😀".to_string()))
+        );
+    }
+    #[test]
+    fn lone_low_surrogate() {
+        assert!(parse(r#""\uDC00""#).is_err());
+    }
+    #[test]
+    fn lone_high_surrogate() {
+        assert!(parse(r#""\uD800x""#).is_err());
+    }
+    #[test]
+    fn raw_multibyte() {
+        assert_eq!(parse("\"héllo\""), Ok(Value::String("héllo".to_string())));
+    }
+    #[test]
+    fn trailing_garbage() {
+        assert!(parse("\"hi\" x").is_err());
+    }
+    #[test]
+    fn simple_number() {
+        assert_eq!(parse("5"), Ok(Value::Number(5.0)));
+    }
+    #[test]
+    fn negative() {
+        assert_eq!(parse("-0.5"), Ok(Value::Number(-0.5)));
+    }
+    #[test]
+    fn exponent() {
+        assert_eq!(parse("1e3"), Ok(Value::Number(1000.0)));
+    }
+    #[test]
+    fn bad_number() {
+        assert!(parse("1.").is_err());
+        assert!(parse("01x").is_err());
+    }
+    #[test]
+    fn empty_input() {
+        assert!(parse("").is_err());
+    }
+}
